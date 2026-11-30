@@ -1,0 +1,8 @@
+.vs/
+bin/
+obj/
+dist/
+DerivedData/
+xcuserdata/
+*.user
+.DS_Store

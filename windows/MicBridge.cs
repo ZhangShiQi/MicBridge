@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -27,7 +28,16 @@ static class Wave {
     [DllImport(Lib)] internal static extern uint waveOutGetNumDevs();
     [DllImport(Lib)] static extern uint waveInGetDevCapsW(UIntPtr id, IntPtr caps, uint size);
     [DllImport(Lib)] static extern uint waveOutGetDevCapsW(UIntPtr id, IntPtr caps, uint size);
-    internal static int Find(bool input, out string name, bool cableReturn=false) {
+    internal sealed class Device {
+        public int Id;
+        public string Name;
+        public int Occurrence=1;
+        public string Key {get{return Occurrence==1 ? Name : Name+" ["+Occurrence+"]";}}
+        public override string ToString(){return Key;}
+        public bool IsCable {get{return Name.StartsWith("CABLE Input",StringComparison.OrdinalIgnoreCase) && Name.IndexOf("VB-Audio",StringComparison.OrdinalIgnoreCase)>=0;}}
+    }
+    internal static List<Device> Devices(bool input) {
+        var devices=new List<Device>();
         int count=(int)(input ? waveInGetNumDevs() : waveOutGetNumDevs());
         int size=input ? 80 : 84;
         IntPtr caps=Marshal.AllocHGlobal(size);
@@ -37,14 +47,10 @@ static class Wave {
                 uint error=input ? waveInGetDevCapsW(id,caps,(uint)size) : waveOutGetDevCapsW(id,caps,(uint)size);
                 if(error!=0) continue;
                 string device=Marshal.PtrToStringUni(IntPtr.Add(caps,8),32).TrimEnd('\0');
-                if(cableReturn ? device.StartsWith("CABLE Output",StringComparison.OrdinalIgnoreCase) && device.IndexOf("VB-Audio",StringComparison.OrdinalIgnoreCase)>=0 :
-                    input ? device.IndexOf("WO Mic",StringComparison.OrdinalIgnoreCase)>=0 :
-                    device.StartsWith("CABLE Input",StringComparison.OrdinalIgnoreCase) && device.IndexOf("VB-Audio",StringComparison.OrdinalIgnoreCase)>=0) {
-                    name=device; return i;
-                }
+                devices.Add(new Device{Id=i,Name=device,Occurrence=1+devices.FindAll(d=>d.Name==device).Count});
             }
         } finally { Marshal.FreeHGlobal(caps); }
-        name=cableReturn ? "未找到 CABLE Output" : input ? "未找到 WO Mic Device" : "未找到 CABLE Input（VB-CABLE）"; return -1;
+        return devices;
     }
     [DllImport(Lib)] internal static extern uint waveInOpen(out IntPtr h,uint id,ref Format f,IntPtr cb,IntPtr ctx,uint flags);
     [DllImport(Lib)] internal static extern uint waveOutOpen(out IntPtr h,uint id,ref Format f,IntPtr cb,IntPtr ctx,uint flags);
@@ -147,16 +153,16 @@ sealed class Audio {
         PublishMax(ref Reduction,(int)Math.Round(-20*Math.Log10(minGain)));
     }
     public volatile string PhoneStatus;
-    public void Run(int mic,int cable,bool wifi=false) {
+    public void Run(int mic,int outputId,bool wifi=false) {
         IntPtr source=IntPtr.Zero,sink=IntPtr.Zero;
 
         PhoneInput phone=null;
         var inputs=new Buffer[5]; var outputs=new Buffer[5];
         try {
             var f=Wave.Format.Mono();
-            Wave.Check(Wave.waveOutOpen(out sink,(uint)cable,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开 VB-CABLE");
+            Wave.Check(Wave.waveOutOpen(out sink,(uint)outputId,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输出设备");
             if(wifi)phone=new PhoneInput();
-            else Wave.Check(Wave.waveInOpen(out source,(uint)mic,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开 WO Mic");
+            else Wave.Check(Wave.waveInOpen(out source,(uint)mic,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输入设备");
             for(int i=0;i<inputs.Length;i++) {
                 if(!wifi){inputs[i]=new Buffer(source,true); inputs[i].Capture();}
                 outputs[i]=new Buffer(sink,false);
@@ -296,11 +302,15 @@ sealed class PanelForm : Form {
         }
         base.Dispose(disposing);
     }
-    readonly Label route=new Label(),gainText=new Label(),level=new Label(),status=new Label();
+    readonly Label gainText=new Label(),level=new Label(),status=new Label();
     readonly CheckBox voice=new CheckBox();
     readonly CheckBox listen=new CheckBox();
 
-    readonly ComboBox sourceMode=new ComboBox();
+    readonly ComboBox sourceMode=new ComboBox(),outputDevice=new ComboBox();
+    const string PhoneName="iPhone · Wi-Fi 直连";
+    string wantedInput="",wantedOutput="";
+    Wave.Device SelectedInput {get{return sourceMode.SelectedItem as Wave.Device;}}
+    Wave.Device SelectedOutput {get{return outputDevice.SelectedItem as Wave.Device;}}
     SpectrumPlot plot;
     readonly CheckBox showSpectrum=new CheckBox();
     readonly Rack rack=new Rack();
@@ -327,7 +337,7 @@ sealed class PanelForm : Form {
         finally{installingCable=false;if(!IsDisposed)installCable.Enabled=cable<0;}
     }
     Audio audio; Thread worker;
-    int mic,cable;
+    int cable=-1;
     static void Put(Control parent,Control c,int x,int y,int w,int h){
         c.SetBounds(x,y,w,h);parent.Controls.Add(c);
     }
@@ -385,7 +395,8 @@ sealed class PanelForm : Form {
         if(!autoStart.Checked || loading)return;
         using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey)){
             key.SetValue("Preset",loaded);
-            key.SetValue("Input",sourceMode.SelectedIndex);
+            key.SetValue("InputDevice",wantedInput);
+            key.SetValue("OutputDevice",wantedOutput);
             key.SetValue("Gain",slider.Value);
         }
     }
@@ -416,7 +427,9 @@ sealed class PanelForm : Form {
             try{
                 loaded=name;rack.Replace(preset.Layers);voice.Checked=preset.Enabled;dirty=false;
                 presets.SelectedItem=name;PresetStatus();
-                sourceMode.SelectedIndex=Convert.ToInt32(key.GetValue("Input",0))==1 ? 1 : 0;
+                wantedInput=Convert.ToString(key.GetValue("InputDevice",Convert.ToInt32(key.GetValue("Input",0))==1 ? PhoneName : ""));
+                wantedOutput=Convert.ToString(key.GetValue("OutputDevice",""));
+                Scan();
                 slider.Value=Math.Max(slider.Minimum,Math.Min(slider.Maximum,Convert.ToInt32(key.GetValue("Gain",0))));
             }finally{loading=false;}
         }
@@ -438,18 +451,15 @@ sealed class PanelForm : Form {
         var header=new Panel{BackColor=Color.FromArgb(27,52,61)};
         Put(this,header,0,0,996,66);
         var title=Heading("MicBridge  /  音频工作台");title.ForeColor=Color.White;Put(header,title,20,19,350,35);
-        sourceMode.DropDownStyle=ComboBoxStyle.DropDownList;sourceMode.AccessibleName="输入来源";
-        sourceMode.Items.AddRange(new string[]{"WO Mic Device","iPhone · Wi-Fi 直连"});sourceMode.SelectedIndex=0;
-        Put(header,sourceMode,574,18,240,30);
-        sourceMode.SelectedIndexChanged+=delegate{Scan();Remember();};
         autoStart.Text="登录时自动启动";autoStart.ForeColor=Color.White;
-        autoStart.AutoCheck=false;Put(header,autoStart,391,17,170,31);
+        autoStart.AutoCheck=false;Put(header,autoStart,650,17,170,31);
         autoStart.Click+=delegate{ConfigureStartup();};
         StyleButton(start,"开始处理",true);Put(header,start,832,13,142,39);
         var io=new Panel{BackColor=Color.White};Put(this,io,16,82,314,382);
         Put(io,Heading("设备与输出"),16,15,170,30);
         StyleButton(update,"检查更新",false);Put(io,update,199,14,90,30);update.Click+=delegate{CheckUpdates(true);};
-        Put(io,route,16,58,285,64);route.AutoEllipsis=true;
+        AddDevicePicker(io,sourceMode,"输入",51);
+        AddDevicePicker(io,outputDevice,"输出",85);
         StyleButton(refresh,"刷新设备",false);Put(io,refresh,16,126,102,29);
         StyleButton(installCable,"安装 VB-CABLE",false);Put(io,installCable,125,126,164,29);
         installCable.Click+=delegate{InstallCable();};
@@ -517,11 +527,16 @@ sealed class PanelForm : Form {
         timer.Start();
     }
     void BeginProcessing(){
-            Scan(); bool wifi=sourceMode.SelectedIndex==1;
-            if((!wifi && mic<0) || cable<0)return;
-            sourceMode.Enabled=false;
-            audio=new Audio { GainDb=slider.Value, Chain=CurrentChain(), Spectrum=showSpectrum.Checked ? new SpectrumBuffer() : null }; worker=new Thread(()=>audio.Run(mic,cable,wifi)); worker.IsBackground=true; worker.Start();
-            refresh.Enabled=false; start.Text="停止"; status.Text="处理中 · 在通话软件中选择 CABLE Output";
+        if(installingCable)return;
+        Scan();
+        if(!start.Enabled)return;
+        int mic=SelectedInput.Id,outputId=SelectedOutput.Id;
+        bool wifi=SelectedInput.Name==PhoneName;
+        sourceMode.Enabled=false;outputDevice.Enabled=false;installCable.Enabled=false;
+        audio=new Audio { GainDb=slider.Value, Chain=CurrentChain(), Spectrum=showSpectrum.Checked ? new SpectrumBuffer() : null };
+        worker=new Thread(()=>audio.Run(mic,outputId,wifi)); worker.IsBackground=true; worker.Start();
+        refresh.Enabled=false; start.Text="停止";
+        status.Text=SelectedOutput.IsCable ? "处理中 · 在通话软件中选择 CABLE Output" : "处理中 · 输出到 "+SelectedOutput.Name;
     }
     void SetSpectrumVisible(){
         bool visible=showSpectrum.Checked;
@@ -547,14 +562,47 @@ sealed class PanelForm : Form {
     void Scan() {
         if(plot!=null)plot.ClearPlot();
         ReadListen();
-        string a,b; mic=Wave.Find(true,out a); cable=Wave.Find(false,out b);
+        var inputs=Wave.Devices(true);
+        var outputs=Wave.Devices(false);
+        var wo=inputs.Find(d=>d.Name.IndexOf("WO Mic",StringComparison.OrdinalIgnoreCase)>=0);
+        var vb=outputs.Find(d=>d.IsCable);
+        cable=vb==null ? -1 : vb.Id;
+        inputs.Add(new Wave.Device{Id=-2,Name=PhoneName});
+        FillPicker(sourceMode,inputs,wantedInput,wo);
+        FillPicker(outputDevice,outputs,wantedOutput,vb);
         installCable.Enabled=cable<0 && !installingCable;
         installCable.Text=cable>=0 ? "VB-CABLE 已就绪" : "安装 VB-CABLE";
-        bool wifi=sourceMode.SelectedIndex==1;sourceMode.Enabled=true;
-        route.Text=(wifi ? "电脑 IPv4    "+PhoneInput.Addresses() : "输入    "+(mic>=0 ? "WO Mic Device" : a))+"\n输出    "+(cable>=0 ? "CABLE Input（VB-CABLE）" : b);
-        start.Text="开始处理"; start.Enabled=(wifi || mic>=0) && cable>=0; refresh.Enabled=true;
+        sourceMode.Enabled=true;outputDevice.Enabled=true;
+        start.Text="开始处理";refresh.Enabled=true;
+        UpdateRoute();
         level.Text="输出峰值  −∞ dBFS     限幅上限  −1 dBFS"; meter.Value=0;
-        status.Text=cable<0 ? "请安装或启用 VB-CABLE，然后刷新设备。" : wifi ? "开始处理后，在 iPhone 上输入电脑的局域网 IPv4。" : mic<0 ? "请安装或启用 WO Mic Device，然后刷新设备。" : "请先用 WO Mic 客户端连接 iPhone。";
+    }
+    void AddDevicePicker(Control panel,ComboBox picker,string label,int y){
+        Put(panel,new Label{Text=label,TextAlign=ContentAlignment.MiddleLeft},16,y,41,26);
+        picker.DropDownStyle=ComboBoxStyle.DropDownList;
+        picker.AccessibleName=label+"设备";picker.DropDownWidth=350;
+        Put(panel,picker,59,y,230,28);
+        picker.SelectionChangeCommitted+=delegate{
+            var device=(Wave.Device)picker.SelectedItem;
+            if(picker==sourceMode)wantedInput=device.Key;else wantedOutput=device.Key;
+            UpdateRoute();Remember();
+        };
+    }
+    static void FillPicker(ComboBox picker,List<Wave.Device> devices,string wanted,Wave.Device preferred){
+        picker.BeginUpdate();
+        try{
+            picker.Items.Clear();
+            picker.Items.AddRange(devices.ToArray());
+            picker.SelectedItem=wanted.Length==0 ? preferred : devices.Find(d=>d.Key==wanted);
+        }finally{picker.EndUpdate();}
+    }
+    void UpdateRoute(){
+        start.Enabled=SelectedInput!=null && SelectedOutput!=null;
+        if(SelectedInput==null)status.Text="请选择输入设备，或连接设备后刷新。";
+        else if(SelectedOutput==null)status.Text="请选择输出设备，或安装 VB-CABLE 后刷新。";
+        else if(SelectedInput.Name==PhoneName)status.Text="电脑 IPv4  "+PhoneInput.Addresses()+" · 开始处理后在 iPhone 上连接。";
+        else if(SelectedInput.Name.IndexOf("WO Mic",StringComparison.OrdinalIgnoreCase)>=0)status.Text="请先用 WO Mic 客户端连接 iPhone。";
+        else status.Text="设备已就绪。";
     }
     [STAThread] public static int Main(string[] args) {
         if(args.Length>0 && args[0]=="--check") {
@@ -579,8 +627,9 @@ sealed class PanelForm : Form {
                 if(amplitude==20 && measured>5 || amplitude==2000 && Math.Abs(measured-2000)>100 ||
                    amplitude==24000 && (measured>17000 || measured<12500)) return 4;
             }
-            string m,c; Wave.Find(true,out m); Wave.Find(false,out c);
-            Console.WriteLine(m+" -> "+c); return 0;
+            foreach(var d in Wave.Devices(true))Console.WriteLine("输入  "+d.Name);
+            foreach(var d in Wave.Devices(false))Console.WriteLine("输出  "+d.Name);
+            return 0;
         }
         bool login=Array.IndexOf(args,"--autostart")>=0;
         try{if(Updates.StartInstalled(login))return 0;}catch(Exception e){Debug.WriteLine(e.Message);}

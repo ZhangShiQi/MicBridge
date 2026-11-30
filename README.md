@@ -6,8 +6,8 @@ Windows 实时人声音频工作台。使用 WO Mic 或配套 iPhone 发送端�
 
 1. 从 [Releases](https://github.com/ZhangShiQi/MicBridge/releases/latest) 下载 Windows ZIP，解压到固定文件夹，运行 MicBridge.exe。请保留旁边的 vendor 文件夹。需要 Windows 10/11 和 .NET Framework 4.8。
 2. 在「设备与输出」点击「安装 VB-CABLE」，确认 Windows 的管理员权限提示。安装程序会使用包内的官方驱动；按厂商说明重启 Windows，然后刷新设备。已有可用驱动时会显示「VB-CABLE 已就绪」。
-3. 选择 WO Mic Device，先在 [WO Mic](https://wolicheng.com/womic/) 客户端连接手机。也可以选择「iPhone · Wi-Fi 直连」，使用本仓库的 [iOS 发送端](ios/README.md)。
-4. 点击「开始处理」，在录音或会议软件中选择 **CABLE Output**。需要监听时勾选「侦听此设备」。
+3. 在左侧「输入」选择录音设备。使用 WO Mic 时，先在 [WO Mic](https://wolicheng.com/womic/) 客户端连接手机。也可以选择「iPhone · Wi-Fi 直连」，使用本仓库的 [iOS 发送端](ios/README.md)。
+4. 「输出」默认选中 CABLE Input，也可选择耳机等播放设备。停止处理后可以切换设备。使用 CABLE Input 时，点击「开始处理」，在录音或会议软件中选择 **CABLE Output**。需要监听时勾选「侦听此设备」。
 
 效果链支持低切、底噪抑制、压缩、增益、限幅、逐层旁路和预设。可按需展开实时频谱，切换输入与输出对比曲线或经典柱状图。最小化后在托盘运行。打开「登录时自动启动」可在下次登录时恢复上次使用的已保存预设。
 

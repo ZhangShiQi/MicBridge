@@ -18,19 +18,26 @@ fi
 
 devices=$(xcrun xcdevice list --timeout 8)
 device=$(printf '%s' "$devices" | xcrun python3 -c '
-import json, sys
+import json, shlex, sys
 
 phones = [d for d in json.load(sys.stdin)
           if d.get("available") and not d.get("simulator")
           and d.get("modelCode", "").startswith("iPhone")]
-requested = sys.argv[1]
-matches = [d for d in phones if not requested or requested in (d["identifier"], d["name"])]
+phones = list({d["identifier"].casefold(): d for d in phones}.values())
+requested = sys.argv[1].strip().strip("“”").strip().casefold()
+matches = [d for d in phones if not requested or requested in
+           (d["identifier"].casefold(), d["name"].casefold(),
+            (d["name"] + " " + d["identifier"]).casefold())]
 if len(matches) != 1:
     if not phones:
         sys.exit("没有找到可用的 iPhone。请连接并解锁手机，确认它已信任这台 Mac。")
-    print("请使用下列设备的 UDID 重新运行脚本：", file=sys.stderr)
+    if requested and not matches:
+        print("没有匹配到输入的设备名或 UDID。", file=sys.stderr)
+    else:
+        print("有多台匹配的 iPhone。", file=sys.stderr)
     for d in phones:
-        print(d["name"], d["identifier"], file=sys.stderr)
+        print(d["name"] + "，请执行：", file=sys.stderr)
+        print("  bash install-iphone.sh " + shlex.quote(d["identifier"]), file=sys.stderr)
     sys.exit(1)
 print(matches[0]["identifier"])
 ' "${1:-}")

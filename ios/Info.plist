@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>MicBridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.1</string>
 <key>UILaunchScreen</key><dict/>
 <key>NSMicrophoneUsageDescription</key><string>使用麦克风向你的 Windows 电脑实时传音。</string>
 <key>NSLocalNetworkUsageDescription</key><string>通过 Wi-Fi 连接你的 MicBridge 接收端。</string>

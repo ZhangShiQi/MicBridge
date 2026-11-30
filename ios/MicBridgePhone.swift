@@ -34,12 +34,14 @@ final class WiFiSender {
     let slots = DispatchSemaphore(value: 4)
     let host: NWEndpoint.Host
     let report: (String) -> Void
+    let onConnected: () -> Void
     private var connection: NWConnection?
     private var running = true
     private var ready = false
 
-    init(host: String, report: @escaping (String) -> Void) {
+    init(host: String, onConnected: @escaping () -> Void, report: @escaping (String) -> Void) {
         self.host = NWEndpoint.Host(host)
+        self.onConnected = onConnected
         self.report = report
     }
     func start() { queue.async { self.connect() } }
@@ -59,6 +61,7 @@ final class WiFiSender {
                     guard let self = self, let c = c, self.connection === c else { return }
                     if error != nil { self.retry(c); return }
                     self.ready = true
+                    self.onConnected()
                     self.report("正在传音 · 可锁屏")
                 })
             case .failed, .waiting: self.retry(c)
@@ -111,7 +114,7 @@ final class Microphone: ObservableObject {
         }
     }
     deinit { if let interruption = interruption { NotificationCenter.default.removeObserver(interruption) } }
-    func start(_ host: String) {
+    func start(_ host: String, onConnected: @escaping () -> Void) {
         guard !active else { return }
         guard IPv4Address(host) != nil else { status = "请输入 Windows 显示的局域网 IPv4 地址"; return }
         active = true
@@ -134,7 +137,11 @@ final class Microphone: ObservableObject {
                     guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else {
                         self.stop("当前麦克风格式不可用"); return
                     }
-                    let sender = WiFiSender(host: host) { text in
+                    let sender = WiFiSender(host: host, onConnected: {
+                        DispatchQueue.main.async {
+                            if self.sessionID == token { onConnected() }
+                        }
+                    }) { text in
                         DispatchQueue.main.async { if self.sessionID == token { self.status = text } }
                     }
                     self.sender = sender
@@ -167,22 +174,66 @@ final class Microphone: ObservableObject {
 
 @main struct MicBridgePhoneApp: App {
     @StateObject private var mic = Microphone()
-    @AppStorage("receiverIPv4") private var address = ""
+    @AppStorage("receiverIPv4") private var lastAddress = ""
+    @AppStorage("receiverIPv4History") private var storedHistory = ""
+    @State private var address = UserDefaults.standard.string(forKey: "receiverIPv4") ?? ""
+    @FocusState private var editingAddress: Bool
+
+    private var recentAddresses: [String] {
+        storedHistory.split(separator: ",").map { String($0) }
+    }
+
+    private func startTransmission() {
+        let host = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        editingAddress = false
+        mic.start(host) {
+            let ordered = [host] + recentAddresses.filter { $0 != host }
+            storedHistory = ordered.prefix(10).joined(separator: ",")
+            lastAddress = host
+        }
+    }
     var body: some Scene {
         WindowGroup {
             NavigationView {
                 Form {
                     Section("Windows 接收端") {
-                        TextField("电脑的局域网 IPv4", text: $address)
-                            .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                            .disabled(mic.active)
+                        HStack {
+                            TextField("电脑的局域网 IPv4", text: $address)
+                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                                .focused($editingAddress)
+                            if !recentAddresses.isEmpty {
+                                Menu {
+                                    ForEach(recentAddresses, id: \.self) { host in
+                                        Button(host) {
+                                            address = host
+                                            editingAddress = false
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .frame(width: 44, height: 44)
+                                }
+                                .accessibilityLabel("选择连接成功过的电脑")
+                            }
+                        }
+                        .disabled(mic.active)
                     }
                     Section {
                         Label(mic.status, systemImage: mic.active ? "mic.fill" : "mic")
                         Button(mic.active ? "停止传音" : "开始传音") {
-                            if mic.active { mic.stop() } else { mic.start(address.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                            if mic.active { mic.stop() } else { startTransmission() }
                         }
-                    } footer: { Text("在电脑上选择 iPhone · Wi-Fi 直连，然后点开始处理。") }
+                    } footer: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("在电脑上选择 iPhone · Wi-Fi 直连，然后点开始处理。")
+                            let info = Bundle.main.infoDictionary
+                            let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+                            let build = info?["CFBundleVersion"] as? String ?? "?"
+                            Text("MicBridge \(version) (\(build))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }.navigationTitle("MicBridge")
             }.navigationViewStyle(.stack)
         }

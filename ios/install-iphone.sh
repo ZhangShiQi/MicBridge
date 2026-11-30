@@ -43,12 +43,27 @@ print(matches[0]["identifier"])
 ' "${1:-}")
 
 build_dir="$HOME/Library/Developer/Xcode/DerivedData/MicBridgePhone-CLI-$device"
+signing=()
+if [[ -n "${MICBRIDGE_SIGNING_PROJECT:-}" ]]; then
+    settings=$(xcrun xcodebuild -project "$MICBRIDGE_SIGNING_PROJECT" -target MicBridgePhone \
+        -configuration Debug -sdk iphoneos -showBuildSettings)
+    team=$(awk '$1 == "DEVELOPMENT_TEAM" {print $3; exit}' <<< "$settings")
+    bundle=$(awk '$1 == "PRODUCT_BUNDLE_IDENTIFIER" {print $3; exit}' <<< "$settings")
+    if [[ -z "$team" || -z "$bundle" ]]; then
+        echo "旧工程中未找到完整的 Team 或 Bundle Identifier，请检查 MICBRIDGE_SIGNING_PROJECT。" >&2
+        exit 1
+    fi
+    signing=("DEVELOPMENT_TEAM=$team" "PRODUCT_BUNDLE_IDENTIFIER=$bundle")
+fi
+echo "正在编译工程：$PWD/MicBridgePhone.xcodeproj"
 xcrun xcodebuild -project MicBridgePhone.xcodeproj -scheme MicBridgePhone \
     -configuration Debug -destination "platform=iOS,id=$device" \
-    -derivedDataPath "$build_dir" -allowProvisioningUpdates build
+    -derivedDataPath "$build_dir" -allowProvisioningUpdates ${signing[@]+"${signing[@]}"} build
 
 app="$build_dir/Build/Products/Debug-iphoneos/MicBridgePhone.app"
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
 xcrun devicectl device install app --device "$device" "$app"
-echo "MicBridge 已安装，正在启动。"
+echo "已安装 MicBridge $version ($build) · $bundle_id，正在启动。"
 xcrun devicectl device process launch --device "$device" "$bundle_id"

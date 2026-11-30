@@ -2,6 +2,16 @@
 
 支持 iOS 16 及以上。用 Mac 解压工程，在 Xcode 打开 MicBridgePhone.xcodeproj，选择 MicBridgePhone target。在 Signing & Capabilities 选择自己的 Team，将 Bundle Identifier 换成自己的唯一标识。连接自己的 iPhone，选它作为运行目标，按 Run。按手机提示开启开发者模式。
 
+## 在 Mac 终端安装到 iPhone
+
+使用 Xcode 16.2 和 iOS 18 时，将 `install-iphone.sh` 放在已经配置好 Team 和 Bundle Identifier 的 `MicBridgePhone.xcodeproj` 旁边。连接并解锁 iPhone，在这个目录的终端运行：
+
+```bash
+bash install-iphone.sh
+```
+
+脚本会选择唯一可用的 iPhone，使用现有签名设置编译、安装并启动 App。有多台手机时，运行 `bash install-iphone.sh "你的 iPhone 名称"` 指定名称，或传入设备 UDID。
+
 ## 首次连接
 
 1. 在 Windows 启动 MicBridge.exe，输入来源选「iPhone · Wi-Fi 直连」，点「开始处理」。保留原来的 VB-CABLE 安装。系统若询问防火墙访问，仅允许可信专用网络。

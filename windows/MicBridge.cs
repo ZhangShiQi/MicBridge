@@ -218,10 +218,40 @@ sealed class PanelForm : Form {
             finally {DestroyIcon(handle);}
         }
     }
+    readonly Button update=new Button();
+    bool checking,pendingUpdate;
+    DateTime nextCheck=DateTime.UtcNow.AddSeconds(3);
+    async void CheckUpdates(bool manual){
+        if(checking || IsDisposed)return;
+        if(pendingUpdate){
+            if(!manual)return;
+            if(worker!=null || dirty || installingCable){MessageBox.Show(this,"请先停止音频处理、完成驱动安装并保存效果链，再重启更新。","MicBridge");return;}
+            try{if(Updates.StartInstalled(false)){Close();return;}pendingUpdate=false;}
+            catch(Exception ex){MessageBox.Show(this,ex.Message,"启动新版失败");return;}
+        }
+        checking=true;update.Enabled=false;update.Text="正在检查…";
+        nextCheck=DateTime.UtcNow.AddHours(6);
+        try{
+            string version=await System.Threading.Tasks.Task.Run((Func<string>)Updates.Check);
+            if(IsDisposed)return;
+            pendingUpdate=version!=null;
+            if(pendingUpdate){
+                status.Text="v"+version+" 已就绪，下次启动自动更新。";
+                if(tray.Visible)tray.ShowBalloonTip(4000,"MicBridge 更新",status.Text,ToolTipIcon.Info);
+            }else if(manual)MessageBox.Show(this,"当前已是最新正式版 v"+Updates.Current.ToString(3)+"。","MicBridge");
+        }catch(Exception ex){
+            nextCheck=DateTime.UtcNow.AddMinutes(30);
+            if(manual && !IsDisposed)MessageBox.Show(this,ex.Message,"检查更新失败");
+        }finally{
+            checking=false;
+            if(!IsDisposed){update.Enabled=true;update.Text=pendingUpdate ? "重启更新" : "检查更新";}
+        }
+    }
     void SetupTray(){
         bridgeIcon=MakeBridgeIcon();Icon=bridgeIcon;
         tray.Icon=bridgeIcon;tray.Text="MicBridge · 音频工作台";
         trayMenu.Items.Add("打开控制面板",null,delegate{RestorePanel();});
+        trayMenu.Items.Add("检查或应用更新",null,delegate{RestorePanel();CheckUpdates(true);});
         trayMenu.Items.Add("退出 MicBridge",null,delegate{RestorePanel();Close();});
         tray.ContextMenuStrip=trayMenu;
         tray.MouseClick+=delegate(object sender,MouseEventArgs e){
@@ -332,7 +362,7 @@ sealed class PanelForm : Form {
     DateTime retryAt;
     const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     const string SettingsKey=@"Software\MicBridge";
-    static string StartupCommand {get{return "\""+Application.ExecutablePath+"\" --autostart";}}
+    static string StartupCommand {get{return "\""+Updates.Launcher+"\" --autostart";}}
     void Remember(){
         if(!autoStart.Checked || loading)return;
         using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey)){
@@ -399,7 +429,8 @@ sealed class PanelForm : Form {
         autoStart.Click+=delegate{ConfigureStartup();};
         StyleButton(start,"开始处理",true);Put(header,start,832,13,142,39);
         var io=new Panel{BackColor=Color.White};Put(this,io,16,82,314,382);
-        Put(io,Heading("设备与输出"),16,15,250,30);
+        Put(io,Heading("设备与输出"),16,15,170,30);
+        StyleButton(update,"检查更新",false);Put(io,update,199,14,90,30);update.Click+=delegate{CheckUpdates(true);};
         Put(io,route,16,58,285,64);route.AutoEllipsis=true;
         StyleButton(refresh,"刷新设备",false);Put(io,refresh,16,126,102,29);
         StyleButton(installCable,"安装 VB-CABLE",false);Put(io,installCable,125,126,164,29);
@@ -437,6 +468,7 @@ sealed class PanelForm : Form {
         var timer=new System.Windows.Forms.Timer { Interval=80 };
         int listenTicks=0;
         timer.Tick+=delegate {
+            if(!pendingUpdate && !checking && DateTime.UtcNow>=nextCheck)CheckUpdates(false);
             if(++listenTicks>=25){listenTicks=0;ReadListen();}
             if(worker==null){
                 if(autoRun && DateTime.UtcNow>=retryAt){
@@ -531,9 +563,12 @@ sealed class PanelForm : Form {
             string m,c; Wave.Find(true,out m); Wave.Find(false,out c);
             Console.WriteLine(m+" -> "+c); return 0;
         }
-        Application.EnableVisualStyles(); Application.Run(new PanelForm(Array.IndexOf(args,"--autostart")>=0)); return 0;
+        bool login=Array.IndexOf(args,"--autostart")>=0;
+        try{if(Updates.StartInstalled(login))return 0;}catch(Exception e){Debug.WriteLine(e.Message);}
+        Application.EnableVisualStyles(); Application.Run(new PanelForm(login)); return 0;
     }
 }
+
 
 
 

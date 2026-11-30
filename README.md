@@ -22,3 +22,9 @@ Windows 实时人声音频工作台。使用 WO Mic 或配套 iPhone 发送端�
     msbuild windows/MicBridge.csproj /p:Configuration=Release
 
 输出目录为 windows/bin/Release。运行 MicBridge.exe --check 执行音频处理自检。iPhone 端需要在 Mac 上用 Xcode 编译，并通过自己的 Apple 开发团队签名。
+
+## Windows 自动更新
+
+从 1.1.0 起，MicBridge 启动后及每六小时检查 GitHub Releases 的最新正式版。新版自动下载到原程序旁边的 .micbridge-updates 目录，通过 SHA-256、版本和音频自检后，在下次启动时启用。请保留原目录并放在当前用户可写的位置。更新无需重新安装驱动。录音途中可以继续工作，也可在停止处理、保存预设后点击「重启更新」。网络失败时，后台会在约 30 分钟后重试。
+
+1.0.0 用户需手动下载一次新版。若自启动已指向旧目录，请在新版中重新启用登录自启动。

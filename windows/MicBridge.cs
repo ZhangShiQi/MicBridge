@@ -540,6 +540,7 @@ sealed class PanelForm : Form {
     }
     [STAThread] public static int Main(string[] args) {
         if(args.Length>0 && args[0]=="--check") {
+            if(!VoiceEffectChecks.Pass())return 5;
             var a=new Audio { GainDb=12 }; short[] x=new short[4800];
             for(int i=0;i<x.Length;i++) x[i]=(short)(i%2==0 ? 30000 : -30000);
             a.Process(x,x.Length);
@@ -568,19 +569,3 @@ sealed class PanelForm : Form {
         Application.EnableVisualStyles(); Application.Run(new PanelForm(login)); return 0;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

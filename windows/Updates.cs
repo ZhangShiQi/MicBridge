@@ -35,6 +35,8 @@ internal static class Updates {
         [DataMember] public Asset[] assets {get;set;}
     }
     static HttpWebRequest Request(string url){
+        if(ServicePointManager.SecurityProtocol!=SecurityProtocolType.SystemDefault)
+            ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
         var request=(HttpWebRequest)WebRequest.Create(url);
         request.UserAgent="MicBridge/"+Current.ToString(3);
         request.Timeout=20000;request.ReadWriteTimeout=30000;
@@ -126,4 +128,3 @@ internal static class Updates {
         }
     }
 }
-

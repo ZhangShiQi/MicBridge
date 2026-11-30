@@ -110,6 +110,7 @@ sealed class Rack : Panel {
         b.Text=title; Put(b,x,y,w,30); b.Click+=delegate{action();};
     }
     public Rack(){
+        Size=new Size(610,241);
         Put(new Label{Text="处理顺序 ↓"},0,0,295,24);
         Put(list,0,28,300,126); list.SelectedIndexChanged+=delegate{Edit();};
         kind.DropDownStyle=ComboBoxStyle.DropDownList; kind.Items.AddRange(Effect.Names); kind.SelectedIndex=0;
@@ -123,8 +124,13 @@ sealed class Rack : Panel {
         ButtonAt(remove,"移除",144,196,66,delegate{
             int i=list.SelectedIndex;effects.RemoveAt(i);RefreshList(Math.Min(i,effects.Count-1));
         });
-        Put(new Label{Text="所选效果参数"},324,0,200,24);
+        var parameters=new Label{Text="所选效果参数"};
+        Put(parameters,324,0,200,24);
         Put(editor,324,28,285,190); RefreshList(0);
+        parameters.Anchor=editor.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+        list.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top|AnchorStyles.Bottom;
+        foreach(Control control in Controls)
+            if(control is Button || control==kind)control.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
     }
     void MoveBy(int delta){
         int i=list.SelectedIndex,j=i+delta;var layer=effects[i];

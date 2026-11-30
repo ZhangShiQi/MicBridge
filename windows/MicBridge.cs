@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -95,10 +97,12 @@ sealed class Buffer : IDisposable {
         int count=Math.Min(Samples,Marshal.ReadInt32(header,IntPtr.Size+4)/2);
         Marshal.Copy(data,samples,0,count); return count;
     }
+    public int PlaySamples { get; private set; }
     public void Play(short[] samples,int count) {
         Marshal.Copy(samples,0,data,count);
         Marshal.WriteInt32(header,IntPtr.Size,count*2);
         Wave.Check(Wave.waveOutWrite(device,header,Size),"输出");
+        PlaySamples=count;
     }
     public void Dispose() {
         if(prepared) {
@@ -152,7 +156,35 @@ sealed class Audio {
         PublishMax(ref Peak,peak);
         PublishMax(ref Reduction,(int)Math.Round(-20*Math.Log10(minGain)));
     }
-    public volatile string PhoneStatus;
+    public volatile PhoneInput Phone;
+    IPAddress Peer {get{var phone=Phone;return phone==null ? null : phone.Peer;}}
+    public int ProcessPeakUs;
+    public volatile int OutputQueueMs;
+    public volatile int LastFrameTick;
+    readonly Stopwatch probeClock=Stopwatch.StartNew();
+    IPAddress probePeer;
+    bool probing;
+    string rtt="—";
+    public long? RttMs {get;private set;}
+    // Called on the UI thread. ICMP has its own timeout and never blocks audio.
+    public async void RefreshRtt(){
+        IPAddress peer=Peer;
+        bool changed=!Object.Equals(peer,probePeer);
+        if(changed){probePeer=peer;rtt="—";RttMs=null;}
+        if(peer==null || probing || (!changed && probeClock.ElapsedMilliseconds<2000))return;
+        probing=true;probeClock.Restart();
+        try {
+            using(var ping=new Ping()){
+                var reply=await ping.SendPingAsync(peer,750);
+                if(Object.Equals(peer,Peer)){
+                    RttMs=reply.Status==IPStatus.Success ? (long?)reply.RoundtripTime : null;
+                    rtt=RttMs.HasValue ? RttMs.Value+" ms" : "无应答";
+                }
+            }
+        } catch(PingException){if(Object.Equals(peer,Peer)){rtt="不可用";RttMs=null;}}
+        finally{probing=false;}
+    }
+    public string Rtt { get{return rtt;} }
     public void Run(int mic,int outputId,bool wifi=false) {
         IntPtr source=IntPtr.Zero,sink=IntPtr.Zero;
 
@@ -161,7 +193,7 @@ sealed class Audio {
         try {
             var f=Wave.Format.Mono();
             Wave.Check(Wave.waveOutOpen(out sink,(uint)outputId,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输出设备");
-            if(wifi)phone=new PhoneInput();
+            if(wifi)Phone=phone=new PhoneInput();
             else Wave.Check(Wave.waveInOpen(out source,(uint)mic,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输入设备");
             for(int i=0;i<inputs.Length;i++) {
                 if(!wifi){inputs[i]=new Buffer(source,true); inputs[i].Capture();}
@@ -171,16 +203,25 @@ sealed class Audio {
             var samples=new short[Buffer.Samples]; int read=0,write=0;
             var idle=Stopwatch.StartNew();
             while(!Stop) {
-                if(outputs[write].Queued || (!wifi && !inputs[read].Done)) {
+                if(wifi && phone.Error!=null)throw new InvalidOperationException(phone.Error);
+                bool outputBusy=outputs[write].Queued;
+                if(outputBusy || (!wifi && !inputs[read].Done)) {
                     if(idle.ElapsedMilliseconds>5000) throw new InvalidOperationException("音频设备无响应，请检查连接并重新开始。");
                     Thread.Sleep(2); continue;
                 }
                 idle.Restart();
                 int count;
-                if(wifi){count=phone.Read(samples);PhoneStatus=phone.Status;}
+                if(wifi)count=phone.Read(samples,!outputs[(write+outputs.Length-1)%outputs.Length].Queued);
                 else {count=inputs[read].Read(samples);inputs[read].Capture();read=(read+1)%inputs.Length;}
                 if(count==0){Thread.Sleep(2);continue;}
-                Process(samples,count); outputs[write].Play(samples,count); write=(write+1)%outputs.Length;
+                long before=Stopwatch.GetTimestamp();
+                Process(samples,count);
+                PublishMax(ref ProcessPeakUs,(int)((Stopwatch.GetTimestamp()-before)*1000000L/Stopwatch.Frequency));
+                int queued=0;
+                foreach(var b in outputs)if(b.Queued)queued+=b.PlaySamples;
+                OutputQueueMs=queued/48;
+                outputs[write].Play(samples,count); write=(write+1)%outputs.Length;
+                LastFrameTick=Environment.TickCount;
 
             }
         } catch(Exception e) { Error=e.Message; }
@@ -297,12 +338,33 @@ sealed class PanelForm : Form {
     }
     protected override void Dispose(bool disposing){
         if(disposing){
+            latencyTips.Dispose();
             tray.Visible=false;tray.Dispose();trayMenu.Dispose();
             if(bridgeIcon!=null){Icon=null;bridgeIcon.Dispose();bridgeIcon=null;}
         }
         base.Dispose(disposing);
     }
     readonly Label gainText=new Label(),level=new Label(),status=new Label();
+    readonly Label latency=new Label();
+    readonly FlowLayoutPanel latencyDetails=new FlowLayoutPanel{WrapContents=false};
+    readonly ToolTip latencyTips=new ToolTip{AutoPopDelay=15000};
+    readonly Label rttMetric=new Label(),rxMetric=new Label(),dropMetric=new Label(),dspMetric=new Label(),outMetric=new Label();
+    void AddMetric(Label label,string name,int width,string tip){
+        label.AutoSize=false;label.Size=new Size(width,latencyDetails.Height);
+        label.TextAlign=ContentAlignment.TopLeft;label.Margin=new Padding(0,0,8,0);
+        label.AccessibleName=name;label.Text=name+" —";
+        latencyDetails.Controls.Add(label);latencyTips.SetToolTip(label,tip);
+    }
+    void ClearMetrics(){
+        foreach(Label label in latencyDetails.Controls)label.Text=label.AccessibleName+" —";
+    }
+    readonly Button toggleLatency=new Button();
+    bool detailsOpen;
+    readonly Panel latencyBar=new Panel{Dock=DockStyle.Bottom,Height=32,BackColor=Color.White};
+    readonly Panel viewport=new Panel{Dock=DockStyle.Fill,AutoScroll=true};
+    readonly Panel workspace=new Panel();
+    readonly Panel header=new Panel(),io=new Panel(),chain=new Panel();
+    bool arranging;
     readonly CheckBox voice=new CheckBox();
     readonly CheckBox listen=new CheckBox();
 
@@ -446,16 +508,19 @@ sealed class PanelForm : Form {
     public PanelForm():this(false){}
     public PanelForm(bool atLogin) {
         Text="MicBridge · 音频工作台"; Font=new Font("Microsoft YaHei UI",9.5f);
-        AutoScaleMode=AutoScaleMode.Dpi;AutoScroll=true;StartPosition=FormStartPosition.CenterScreen;
-        ClientSize=new Size(996,513);BackColor=Color.FromArgb(237,242,242);ForeColor=Color.FromArgb(32,53,61);
-        var header=new Panel{BackColor=Color.FromArgb(27,52,61)};
-        Put(this,header,0,0,996,66);
+        AutoScaleMode=AutoScaleMode.Dpi;AutoScroll=false;StartPosition=FormStartPosition.CenterScreen;
+        ClientSize=new Size(996,539);BackColor=Color.FromArgb(237,242,242);ForeColor=Color.FromArgb(32,53,61);
+        Controls.Add(viewport);
+        Controls.Add(latencyBar);
+        Put(viewport,workspace,0,0,ClientSize.Width,ClientSize.Height-latencyBar.Height);
+        header.BackColor=Color.FromArgb(27,52,61);
+        Put(workspace,header,0,0,996,66);
         var title=Heading("MicBridge  /  音频工作台");title.ForeColor=Color.White;Put(header,title,20,19,350,35);
         autoStart.Text="登录时自动启动";autoStart.ForeColor=Color.White;
         autoStart.AutoCheck=false;Put(header,autoStart,650,17,170,31);
         autoStart.Click+=delegate{ConfigureStartup();};
         StyleButton(start,"开始处理",true);Put(header,start,832,13,142,39);
-        var io=new Panel{BackColor=Color.White};Put(this,io,16,82,314,382);
+        io.BackColor=Color.White;Put(workspace,io,16,82,314,382);
         Put(io,Heading("设备与输出"),16,15,170,30);
         StyleButton(update,"检查更新",false);Put(io,update,199,14,90,30);update.Click+=delegate{CheckUpdates(true);};
         AddDevicePicker(io,sourceMode,"输入",51);
@@ -473,7 +538,7 @@ sealed class PanelForm : Form {
         Put(io,slider,12,248,285,46);slider.Minimum=-24;slider.Maximum=30;slider.TickFrequency=6;
         slider.ValueChanged+=delegate { UpdateGain();Remember(); }; UpdateGain();
         Put(io,level,16,310,292,28);Put(io,meter,16,344,282,13);meter.Maximum=60;
-        var chain=new Panel{BackColor=Color.White};Put(this,chain,344,82,634,382);
+        chain.BackColor=Color.White;Put(workspace,chain,344,82,634,382);
         Put(chain,Heading("效果链"),16,15,180,31);voice.Text="启用效果链";voice.Checked=true;Put(chain,voice,474,16,144,26);
         presets.DropDownStyle=ComboBoxStyle.DropDownList;presets.AccessibleName="效果链预设";Put(chain,presets,16,56,209,30);
         var load=new Button();StyleButton(load,"加载",false);Put(chain,load,233,54,72,30);load.Click+=delegate{LoadPreset();};
@@ -484,9 +549,37 @@ sealed class PanelForm : Form {
         rack.Changed+=delegate{if(!loading)UpdateChain();MarkDirty();};
         voice.CheckedChanged+=delegate{if(!loading)UpdateChain();MarkDirty();};
         showSpectrum.Text="显示实时频谱";
-        Put(this,showSpectrum,16,475,144,28);
+        Put(workspace,showSpectrum,16,475,144,28);
         showSpectrum.CheckedChanged+=delegate{SetSpectrumVisible();};
-        Put(this,status,165,478,813,25);
+        Put(workspace,status,165,478,813,25);
+        latency.Text="综合延迟估算  —";
+        Put(latencyBar,latency,16,7,156,24);
+        latencyTips.SetToolTip(latency,"综合估算包含接收缓冲、处理、输出排队及半个网络往返时间。缺少网络测量时只显示本机估算。采集、驱动与耳机出声耗时未计入。");
+        StyleButton(toggleLatency,"▸",false);Put(latencyBar,toggleLatency,174,4,26,24);
+        toggleLatency.AccessibleName="展开延迟详情";
+        latencyTips.SetToolTip(toggleLatency,toggleLatency.AccessibleName);
+        Put(latencyBar,latencyDetails,209,7,769,24);latencyDetails.Visible=false;
+        AddMetric(rttMetric,"RTT",88,"电脑到 iPhone 的 ping 往返时间；综合估算取其一半。");
+        AddMetric(rxMetric,"BUF",94,"接收缓冲：已到达电脑、尚待处理的音频时长。");
+        AddMetric(dropMetric,"DROP",190,"最近 10 秒接收缓冲溢出时跳过的帧数和音频时长。每帧 20 ms。");
+        AddMetric(dspMetric,"DSP",115,"最近一个界面刷新周期内，处理一帧音频的峰值耗时。");
+        AddMetric(outMetric,"OUT",95,"输出排队：当前音频帧前面已交给 Windows 播放的音频时长估算。");
+        var topRight=AnchorStyles.Top|AnchorStyles.Right;
+        var stretch=AnchorStyles.Left|topRight;
+        header.Anchor=stretch;
+        autoStart.Anchor=start.Anchor=voice.Anchor=topRight;
+        chain.Anchor=status.Anchor=latencyDetails.Anchor=stretch;
+        rack.Anchor=stretch|AnchorStyles.Bottom;
+        level.Anchor=meter.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
+        MinimumSize=SizeFromClientSize(new Size(996,539));
+        ClientSizeChanged+=delegate{LayoutDiagnostics();};
+        toggleLatency.Click+=delegate{
+            detailsOpen=!detailsOpen;
+            toggleLatency.Text=detailsOpen ? "◂" : "▸";
+            toggleLatency.AccessibleName=detailsOpen ? "收起延迟详情" : "展开延迟详情";
+            latencyTips.SetToolTip(toggleLatency,toggleLatency.AccessibleName);
+            latencyDetails.Visible=detailsOpen;
+        };
         try{ListPresets();}catch(Exception ex){MessageBox.Show(this,ex.Message,"读取预设列表失败");}
         PresetStatus();        refresh.Click+=delegate { Scan(); };
         start.Click+=delegate {
@@ -505,14 +598,32 @@ sealed class PanelForm : Form {
                 }
                 return;
             }
-            if(audio.PhoneStatus!=null)status.Text=audio.PhoneStatus+" · TCP "+PhoneInput.Port;
+            var phone=audio.Phone;
+            if(phone!=null)status.Text=(phone.Peer==null ? "等待 iPhone" : "iPhone 已连接")+" · TCP "+PhoneInput.Port;
+            int dsp=Interlocked.Exchange(ref audio.ProcessPeakUs,0);
+            audio.RefreshRtt();
+            int buffered=0,drops=0;
+            bool connected=phone!=null && phone.Peer!=null;
+            if(connected)phone.Snapshot(out buffered,out drops);
+            bool hasFrame=audio.LastFrameTick!=0 && unchecked((uint)(Environment.TickCount-audio.LastFrameTick))<500 && (phone==null || phone.Peer!=null);
+            double subtotal=buffered+dsp/1000.0+audio.OutputQueueMs;
+            bool localOnly=phone!=null && !audio.RttMs.HasValue;
+            double estimate=subtotal+(phone!=null ? audio.RttMs.GetValueOrDefault()/2.0 : 0);
+            latency.Text=!hasFrame ? "综合延迟估算  —" : (localOnly ? "本机延迟估算  ≈ " : "综合延迟估算  ≈ ")+estimate.ToString("0")+" ms";
+            if(detailsOpen){
+                rttMetric.Text="RTT "+(connected ? audio.Rtt : "—");
+                rxMetric.Text="BUF "+(connected ? buffered+" ms" : "—");
+                dropMetric.Text="DROP "+(connected ? drops+" fr / "+(drops*20)+" ms" : "—");
+                dspMetric.Text="DSP "+(hasFrame ? (dsp/1000.0).ToString("0.00")+" ms" : "—");
+                outMetric.Text="OUT "+(hasFrame ? audio.OutputQueueMs+" ms" : "—");
+            }
             if(Visible && audio.Spectrum!=null)plot.RefreshAudio(audio.Spectrum);
             int peak=System.Threading.Interlocked.Exchange(ref audio.Peak,0);
             int reduction=System.Threading.Interlocked.Exchange(ref audio.Reduction,0);
             double db=20*Math.Log10(Math.Max(1,peak)/32768.0);
             meter.Value=Math.Max(0,Math.Min(60,60+(int)Math.Round(db)));
             level.Text="输出峰值  "+(peak==0 ? "−∞" : db.ToString("0.0"))+" dBFS     限幅衰减  "+reduction+" dB";
-            if(!worker.IsAlive) { worker=null; string error=audio.Error; audio=null; Scan(); if(error!=null) status.Text=error; }
+            if(!worker.IsAlive) { worker=null; string error=audio.Error; audio=null; latency.Text="综合延迟估算  —"; ClearMetrics(); Scan(); if(error!=null) status.Text=error; }
         };
         FormClosing+=delegate(object sender,FormClosingEventArgs e) {
             if(dirty && e.CloseReason==CloseReason.UserClosing && MessageBox.Show(this,"效果链有未保存的修改。放弃修改并退出吗？","退出 MicBridge",MessageBoxButtons.OKCancel)!=DialogResult.OK){e.Cancel=true;return;}
@@ -525,6 +636,10 @@ sealed class PanelForm : Form {
             catch(Exception ex){status.Text="无法恢复上次预设："+ex.Message+"。请选择预设后开始处理。";}
         }
         timer.Start();
+    }
+    protected override void OnLoad(EventArgs e){
+        base.OnLoad(e);
+        LayoutDiagnostics();
     }
     void BeginProcessing(){
         if(installingCable)return;
@@ -542,15 +657,54 @@ sealed class PanelForm : Form {
         bool visible=showSpectrum.Checked;
         if(visible && plot==null){
             plot=new SpectrumPlot();
-            Put(this,plot,showSpectrum.Left,showSpectrum.Bottom+5,status.Right-showSpectrum.Left,178);
+            Put(workspace,plot,showSpectrum.Left,showSpectrum.Bottom+5,status.Right-showSpectrum.Left,178);
+            plot.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
         }
         if(audio!=null)audio.Spectrum=visible ? new SpectrumBuffer() : null;
         if(plot!=null){
             plot.ClearPlot();
             plot.Visible=visible;
-            if(WindowState==FormWindowState.Normal)
-                ClientSize=new Size(ClientSize.Width,visible ? plot.Bottom+10 : showSpectrum.Bottom+10);
         }
+        int spectrumHeight=(int)Math.Round(183*header.Height/66.0);
+        if(WindowState==FormWindowState.Normal){
+            if(visible){
+                var area=Screen.FromControl(this).WorkingArea;
+                spectrumGrowth=Math.Max(0,Math.Min(spectrumHeight,area.Height-Height));
+                if(spectrumGrowth>0){
+                    int top=Math.Max(area.Top,Math.Min(Top,area.Bottom-Height-spectrumGrowth));
+                    SetBounds(Left,top,Width,Height+spectrumGrowth);
+                }
+            }else{
+                Height=Math.Max(MinimumSize.Height,Height-spectrumGrowth);
+            }
+        }else if(visible)spectrumGrowth=spectrumHeight;
+        LayoutDiagnostics();
+    }
+    int spectrumGrowth;
+    void LayoutDiagnostics(){
+        if(arranging || WindowState==FormWindowState.Minimized)return;
+        arranging=true;
+        try{
+            double scale=header.Height/66.0;
+            Func<int,int> px=v=>(int)Math.Round(v*scale);
+            bool spectrum=plot!=null && showSpectrum.Checked;
+            int needed=px(539+(spectrum ? 183 : 0));
+            int cardExtra=Math.Max(0,ClientSize.Height-px(539)-(spectrum ? spectrumGrowth : 0));
+            if(WindowState==FormWindowState.Maximized && spectrum)
+                cardExtra=Math.Max(0,ClientSize.Height-needed)/3;
+            // Anchor children to a bounded workspace. The scrollable viewport contains
+            // only this top-left-aligned panel, never right-anchored children.
+            int height=Math.Max(ClientSize.Height,needed+cardExtra);
+            int width=ClientSize.Width-(height>ClientSize.Height ? SystemInformation.VerticalScrollBarWidth : 0);
+            workspace.Size=new Size(Math.Max(1,width),height-latencyBar.Height);
+            chain.Height=io.Height=px(382)+cardExtra;
+            showSpectrum.Top=io.Bottom+px(11);
+            status.Top=showSpectrum.Top+px(3);
+            if(spectrum){
+                plot.Top=showSpectrum.Bottom+px(5);
+                plot.Height=Math.Max(px(178),workspace.Height-plot.Top-px(4));
+            }
+        }finally{arranging=false;}
     }
     Effect[] CurrentChain(){return voice.Checked ? rack.Active() : new Effect[0];}
     void UpdateChain(){if(audio!=null) audio.Chain=CurrentChain();}

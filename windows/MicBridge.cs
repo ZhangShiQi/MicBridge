@@ -225,9 +225,27 @@ sealed class PanelForm : Form {
         if(checking || IsDisposed)return;
         if(pendingUpdate){
             if(!manual)return;
-            if(worker!=null || dirty || installingCable){MessageBox.Show(this,"请先停止音频处理、完成驱动安装并保存效果链，再重启更新。","MicBridge");return;}
-            try{if(Updates.StartInstalled(false)){Close();return;}pendingUpdate=false;}
-            catch(Exception ex){MessageBox.Show(this,ex.Message,"启动新版失败");return;}
+            if(worker!=null && worker.IsAlive){
+                MessageBox.Show(this, audio.Stop ? "音频处理正在停止，请稍后再点重启更新。" : "音频仍在处理中。请点「停止」，再重启更新。","重启更新");return;
+            }
+            if(installingCable){MessageBox.Show(this,"VB-CABLE 正在安装，请等待安装完成。","重启更新");return;}
+            if(dirty){
+                var answer=MessageBox.Show(this,
+                    "效果链有未保存的修改。是否先保存？\n\n是：保存后更新\n否：放弃修改并更新\n取消：返回工作台",
+                    "重启更新",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button1);
+                if(answer==DialogResult.Cancel)return;
+                if(answer==DialogResult.Yes){
+                    SavePreset(loaded!=ChainPreset.Factory);
+                    if(dirty)return;
+                }
+            }
+            try{
+                if(Updates.StartInstalled(false)){
+                    // The user resolved any unsaved edits above and the new process started.
+                    dirty=false;Close();return;
+                }
+                pendingUpdate=false;
+            }            catch(Exception ex){MessageBox.Show(this,ex.Message,"启动新版失败");return;}
         }
         checking=true;update.Enabled=false;update.Text="正在检查…";
         nextCheck=DateTime.UtcNow.AddHours(6);

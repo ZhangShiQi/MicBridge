@@ -12,6 +12,18 @@ try {
     $form.Opacity = 0
     $form.Show()
     [Windows.Forms.Application]::DoEvents()
+    $recorderButton = (Field header).Controls | Where-Object Text -eq '录音机'
+    $recorderButton.PerformClick()
+    $recorder = Field recorder
+    if (!$recorder.Visible -or $recorder.Text -ne '录音机') { throw 'Recorder window did not open' }
+    if ($StartupImage) {
+        $bitmap = [Drawing.Bitmap]::new($recorder.Width,$recorder.Height)
+        try {
+            $recorder.DrawToBitmap($bitmap,[Drawing.Rectangle]::new(0,0,$recorder.Width,$recorder.Height))
+            $bitmap.Save([IO.Path]::ChangeExtension($StartupImage,'recorder.png'))
+        } finally { $bitmap.Dispose() }
+    }
+    $recorder.Close()
     if ($StartupImage) {
         $bitmap = [Drawing.Bitmap]::new($form.Width,$form.Height)
         try {

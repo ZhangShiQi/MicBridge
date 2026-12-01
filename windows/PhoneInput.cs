@@ -36,20 +36,24 @@ sealed class PhoneInput : IDisposable {
     const int FrameBytes=Buffer.Samples*2;
     readonly TcpListener listener;
     readonly Thread receiver;
+    readonly Action<byte[]> recordFrame;
+    readonly Action disconnected;
     readonly object gate=new object();
     // Capacity absorbs bursts; it is not the target playback delay.
-    internal const int Capacity=16;
+    internal const int Capacity=24;
     const int StartFrames=3;
     readonly byte[][] frames=Enumerable.Range(0,Capacity).Select(i=>new byte[FrameBytes]).ToArray();
     readonly RecentAudioEvents drops=new RecentAudioEvents();
     int head,count;
+    double filteredDepth,shortenBudget;
     bool priming=true;
     TcpClient active;
     volatile bool stopping;
     public volatile IPAddress Peer;
     public volatile string Error;
     public PhoneInput():this(IPAddress.Any,Port){}
-    internal PhoneInput(IPAddress bind,int port){
+    internal PhoneInput(IPAddress bind,int port,Action<byte[]> recordFrame=null,Action disconnected=null){
+        this.recordFrame=recordFrame;this.disconnected=disconnected;
         listener=new TcpListener(bind,port);
         listener.Start(1);
         receiver=new Thread(ReceiveLoop){IsBackground=true,Name="MicBridge network audio"};
@@ -83,6 +87,7 @@ sealed class PhoneInput : IDisposable {
                         var frame=new byte[FrameBytes];
                         Peer=((IPEndPoint)socket.RemoteEndPoint).Address;
                         while(!stopping && Fill(socket,frame)){
+                            if(recordFrame!=null)recordFrame(frame);
                             lock(gate){
                                 if(count==frames.Length){
                                     head=(head+1)%frames.Length;count--;drops.Add(1,0);
@@ -93,7 +98,7 @@ sealed class PhoneInput : IDisposable {
                             }
                         }
                     }catch(SocketException){/* Peer closed or timed out; accept its next connection. */}
-                    finally{lock(gate){Peer=null;active=null;head=count=0;priming=true;drops.Clear();}}
+                    finally{lock(gate){Peer=null;active=null;head=count=0;filteredDepth=shortenBudget=0;priming=true;drops.Clear();}if(disconnected!=null)disconnected();}
                 }
             }
         }catch(Exception e){if(!stopping)Error=e.Message;}
@@ -102,17 +107,51 @@ sealed class PhoneInput : IDisposable {
         lock(gate){int unused;drops.Read(out droppedFrames,out unused);bufferedMs=count*20;}
     }
     public int Read(short[] samples,bool outputDrained=false){
+        int budget;
         lock(gate){
             if(count==0){
-                if(outputDrained)priming=true;
+                if(outputDrained){priming=true;filteredDepth=shortenBudget=0;}
                 return 0;
             }
             if(priming && count<StartFrames)return 0;
             priming=false;
             System.Buffer.BlockCopy(frames[head],0,samples,0,FrameBytes);
             head=(head+1)%frames.Length;count--;
-            return Buffer.Samples;
+            // Filter burst peaks. Only compress when both the trend and the current
+            // queue are high; leave normal traffic sample-identical.
+            filteredDepth+=(count-filteredDepth)*0.04;
+            double excess=Math.Min(count,filteredDepth)-6;
+            if(excess<=0)shortenBudget=0;
+            else shortenBudget=Math.Min(768,shortenBudget+Math.Min(144,excess*18));
+            budget=(int)shortenBudget;
         }
+        if(budget<384)return Buffer.Samples;
+        int removed=Shorten(samples,budget);
+        lock(gate){shortenBudget=Math.Max(0,shortenBudget-removed);}
+        return Buffer.Samples-removed;
+    }
+    // Crossfade between similar waveform segments instead of dropping a whole
+    // 20 ms frame. Keep the original ends for continuity across frame boundaries.
+    static int Shorten(short[] samples,int budget){
+        const int start=96, overlap=144;
+        int best=128;
+        double minimum=double.MaxValue;
+        int limit=Math.Min(budget,Buffer.Samples-start-overlap-1);
+        for(int shift=128;shift<=limit;shift+=2){
+            double error=0;
+            for(int i=0;i<overlap;i+=4){
+                double delta=samples[start+i]-samples[start+shift+i];
+                error+=delta*delta;
+            }
+            if(error<=minimum){minimum=error;best=shift;}
+        }
+        for(int i=0;i<overlap;i++){
+            int at=start+i;
+            samples[at]=(short)((samples[at]*(overlap-1-i)+samples[at+best]*i)/(overlap-1));
+        }
+        int tail=start+overlap;
+        Array.Copy(samples,tail+best,samples,tail,Buffer.Samples-tail-best);
+        return best;
     }
     public void Dispose(){
         lock(gate){stopping=true;if(active!=null)active.Close();}

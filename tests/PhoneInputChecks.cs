@@ -23,7 +23,39 @@ static class PhoneInputChecks {
         Wait(()=>p.Peer!=null);
         return client;
     }
-    static void Main(){
+    static void CheckRateMismatch(){
+        var pcm=new short[960];
+        var frame=new byte[1920];
+        using(var phone=new PhoneInput(IPAddress.Loopback,0))
+        using(var client=Open(phone)){
+            client.NoDelay=true;
+            var stream=client.GetStream();
+            int credit=0,framesPlayed=0,compressed=0;
+            for(int n=0;n<1000;n++){
+                for(int i=0;i<pcm.Length;i++)
+                    pcm[i]=(short)(12000*Math.Sin((n*960+i)*2*Math.PI/240));
+                pcm[0]=(short)n;pcm[959]=(short)(-n);
+                System.Buffer.BlockCopy(pcm,0,frame,0,frame.Length);
+                int depth=Depth(phone),drops=Drops(phone);
+                stream.Write(frame,0,frame.Length);
+                Wait(()=>Depth(phone)>depth || Drops(phone)>drops);
+                credit+=864; // output consumes 90% of incoming samples per simulated tick
+                while(credit>=960 && Depth(phone)>0){
+                    int length=phone.Read(pcm);
+                    if(length==0)break;
+                    Require(pcm[length-1]==-pcm[0],"Lost PCM frame boundary");
+                    if(Drops(phone)==0)Require(pcm[0]==framesPlayed,"Missing source frame");
+                    credit-=length;framesPlayed++;
+                    if(length<960)compressed++;
+                }
+            }
+            Console.WriteLine("Rate mismatch: dropped={0} frames, shortened={1}, queued={2} ms",Drops(phone),compressed,Depth(phone));
+            Require(Drops(phone)==0 && compressed>0,"Persistent rate mismatch caused hard drops");
+        }
+    }
+    static void Main(string[] args){
+        CheckRateMismatch();
+        if(args.Length>0 && args[0]=="--drift-only")return;
         var samples=new short[960];
         var frame=new byte[1920];
         using(var phone=new PhoneInput(IPAddress.Loopback,0)){

@@ -157,6 +157,17 @@ sealed class Audio {
         PublishMax(ref Reduction,(int)Math.Round(-20*Math.Log10(minGain)));
     }
     public volatile PhoneInput Phone;
+    public WaveRecording Recording;
+    volatile bool inputReady;
+    public bool CanRecord {get{return inputReady && !Stop && (Phone==null || Phone.Peer!=null);}}
+    void CaptureRecording(Array frame,int bytes){
+        var recording=Volatile.Read(ref Recording);
+        if(recording!=null)recording.Capture(frame,bytes);
+    }
+    void EndRecording(string reason){
+        var recording=Volatile.Read(ref Recording);
+        if(recording!=null)recording.Stop(reason);
+    }
     IPAddress Peer {get{var phone=Phone;return phone==null ? null : phone.Peer;}}
     public int ProcessPeakUs;
     public volatile int OutputQueueMs;
@@ -193,13 +204,15 @@ sealed class Audio {
         try {
             var f=Wave.Format.Mono();
             Wave.Check(Wave.waveOutOpen(out sink,(uint)outputId,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输出设备");
-            if(wifi)Phone=phone=new PhoneInput();
+            if(wifi)Phone=phone=new PhoneInput(IPAddress.Any,PhoneInput.Port,
+                frame=>CaptureRecording(frame,frame.Length),()=>EndRecording("iPhone 连接已中断"));
             else Wave.Check(Wave.waveInOpen(out source,(uint)mic,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输入设备");
             for(int i=0;i<inputs.Length;i++) {
                 if(!wifi){inputs[i]=new Buffer(source,true); inputs[i].Capture();}
                 outputs[i]=new Buffer(sink,false);
             }
             if(!wifi)Wave.Check(Wave.waveInStart(source),"启动采集");
+            inputReady=true;
             var samples=new short[Buffer.Samples]; int read=0,write=0;
             var idle=Stopwatch.StartNew();
             while(!Stop) {
@@ -214,6 +227,7 @@ sealed class Audio {
                 if(wifi)count=phone.Read(samples,!outputs[(write+outputs.Length-1)%outputs.Length].Queued);
                 else {count=inputs[read].Read(samples);inputs[read].Capture();read=(read+1)%inputs.Length;}
                 if(count==0){Thread.Sleep(2);continue;}
+                if(!wifi)CaptureRecording(samples,count*2);
                 long before=Stopwatch.GetTimestamp();
                 Process(samples,count);
                 PublishMax(ref ProcessPeakUs,(int)((Stopwatch.GetTimestamp()-before)*1000000L/Stopwatch.Frequency));
@@ -227,6 +241,7 @@ sealed class Audio {
         } catch(Exception e) { Error=e.Message; }
         finally {
 
+            inputReady=false;EndRecording(Error ?? "输入处理已停止");
             if(phone!=null)phone.Dispose();
             if(source!=IntPtr.Zero) Wave.waveInReset(source);
             if(sink!=IntPtr.Zero) Wave.waveOutReset(sink);
@@ -244,27 +259,6 @@ sealed class PanelForm : Form {
     Icon bridgeIcon;
     FormWindowState restoreState=FormWindowState.Normal;
 
-    [DllImport("user32.dll")]
-    static extern bool DestroyIcon(IntPtr icon);
-
-    static Icon MakeBridgeIcon(){
-        using(var bitmap=new Bitmap(32,32))
-        using(var g=Graphics.FromImage(bitmap)){
-            g.Clear(Color.Transparent);
-            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using(var background=new SolidBrush(Color.FromArgb(16,99,98)))
-                g.FillEllipse(background,1,1,30,30);
-            using(var pen=new Pen(Color.White,3)){
-                pen.StartCap=pen.EndCap=System.Drawing.Drawing2D.LineCap.Round;
-                int[] heights={3,7,10,5,2};
-                for(int i=0;i<heights.Length;i++)
-                    g.DrawLine(pen,6+5*i,16-heights[i],6+5*i,16+heights[i]);
-            }
-            IntPtr handle=bitmap.GetHicon();
-            try {return (Icon)Icon.FromHandle(handle).Clone();}
-            finally {DestroyIcon(handle);}
-        }
-    }
     readonly Button update=new Button();
     bool checking,pendingUpdate;
     DateTime nextCheck=DateTime.UtcNow.AddSeconds(3);
@@ -313,7 +307,7 @@ sealed class PanelForm : Form {
         }
     }
     void SetupTray(){
-        bridgeIcon=MakeBridgeIcon();Icon=bridgeIcon;
+        bridgeIcon=Icon.ExtractAssociatedIcon(typeof(PanelForm).Assembly.Location);Icon=bridgeIcon;
         tray.Icon=bridgeIcon;tray.Text="MicBridge · 音频工作台";
         trayMenu.Items.Add("打开控制面板",null,delegate{RestorePanel();});
         trayMenu.Items.Add("检查或应用更新",null,delegate{RestorePanel();CheckUpdates(true);});
@@ -398,6 +392,7 @@ sealed class PanelForm : Form {
         }catch(Exception ex){if(!IsDisposed)status.Text="安装失败："+ex.Message;}
         finally{installingCable=false;if(!IsDisposed)installCable.Enabled=cable<0;}
     }
+    RecorderForm recorder;
     Audio audio; Thread worker;
     int cable=-1;
     static void Put(Control parent,Control c,int x,int y,int w,int h){
@@ -516,6 +511,11 @@ sealed class PanelForm : Form {
         header.BackColor=Color.FromArgb(27,52,61);
         Put(workspace,header,0,0,996,66);
         var title=Heading("MicBridge  /  音频工作台");title.ForeColor=Color.White;Put(header,title,20,19,350,35);
+        var openRecorder=new Button();StyleButton(openRecorder,"录音机",false);Put(header,openRecorder,535,15,96,35);
+        openRecorder.Click+=delegate{
+            if(recorder==null || recorder.IsDisposed){recorder=new RecorderForm(()=>audio,()=>SelectedInput==null ? null : SelectedInput.Name);recorder.Icon=bridgeIcon;recorder.Show(this);}
+            else {if(recorder.WindowState==FormWindowState.Minimized)recorder.WindowState=FormWindowState.Normal;recorder.Activate();}
+        };
         autoStart.Text="登录时自动启动";autoStart.ForeColor=Color.White;
         autoStart.AutoCheck=false;Put(header,autoStart,650,17,170,31);
         autoStart.Click+=delegate{ConfigureStartup();};
@@ -567,7 +567,7 @@ sealed class PanelForm : Form {
         var topRight=AnchorStyles.Top|AnchorStyles.Right;
         var stretch=AnchorStyles.Left|topRight;
         header.Anchor=stretch;
-        autoStart.Anchor=start.Anchor=voice.Anchor=topRight;
+        openRecorder.Anchor=autoStart.Anchor=start.Anchor=voice.Anchor=topRight;
         chain.Anchor=status.Anchor=latencyDetails.Anchor=stretch;
         rack.Anchor=stretch|AnchorStyles.Bottom;
         level.Anchor=meter.Anchor=AnchorStyles.Left|AnchorStyles.Bottom;
@@ -626,7 +626,11 @@ sealed class PanelForm : Form {
             if(!worker.IsAlive) { worker=null; string error=audio.Error; audio=null; latency.Text="综合延迟估算  —"; ClearMetrics(); Scan(); if(error!=null) status.Text=error; }
         };
         FormClosing+=delegate(object sender,FormClosingEventArgs e) {
+            if(recorder!=null && recorder.SavingCopy){
+                e.Cancel=true;MessageBox.Show(this,"正在保存录音副本，请稍后退出。","录音机");return;
+            }
             if(dirty && e.CloseReason==CloseReason.UserClosing && MessageBox.Show(this,"效果链有未保存的修改。放弃修改并退出吗？","退出 MicBridge",MessageBoxButtons.OKCancel)!=DialogResult.OK){e.Cancel=true;return;}
+            if(recorder!=null && !recorder.IsDisposed)recorder.Close();
             timer.Stop(); if(audio!=null) { audio.Stop=true; worker.Join(1500); } };
         SetupTray();
         Scan();

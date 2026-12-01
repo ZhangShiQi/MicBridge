@@ -64,6 +64,67 @@ internal static class Updates {
         using(Process.Start(new ProcessStartInfo(exe,login ? "--autostart" : ""){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(exe)})){}
         return true;
     }
+    internal static bool InUpdateDirectory {
+        get {return !String.Equals(Application.ExecutablePath,Launcher,StringComparison.OrdinalIgnoreCase);}
+    }
+    static readonly string[] PackageFiles={"README.md","vendor/VBCABLE.zip","MicBridge.exe"};
+    static bool IsLink(string path){
+        return (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0;
+    }
+    static void InstallFile(string source,string destination){
+        string temporary=destination+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try{
+            File.Copy(source,temporary);
+            if(File.Exists(destination))File.Replace(temporary,destination,null);
+            else File.Move(temporary,destination);
+        }finally{if(File.Exists(temporary))File.Delete(temporary);}
+    }
+    internal static void PromoteAndLaunch(bool login){
+        var stage=new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+        Version staged;
+        if(!Version.TryParse(stage.Name,out staged) || staged!=Current || IsLink(stage.FullName) || IsLink(Cache))
+            throw new InvalidDataException("更新目录与程序版本不匹配。");
+        string root=Path.GetDirectoryName(Launcher);
+        // Old launchers can still hold the destination executable while this process starts.
+        var elapsed=Stopwatch.StartNew();
+        for(;;){
+            try{
+                using(File.Open(Path.Combine(Cache,"install.lock"),FileMode.OpenOrCreate,FileAccess.Write,FileShare.None)){
+                    if(!File.Exists(Launcher) || FileVersion(Launcher)<Current){
+                        foreach(string name in PackageFiles)
+                            if(!File.Exists(Path.Combine(stage.FullName,name)))throw new InvalidDataException("更新文件不完整。");
+                        string vendor=Directory.CreateDirectory(Path.Combine(root,"vendor")).FullName;
+                        if(IsLink(vendor))throw new InvalidDataException("驱动目录是重解析点。");
+                        // Commit the executable last so an interrupted install can be retried.
+                        foreach(string name in PackageFiles)
+                            InstallFile(Path.Combine(stage.FullName,name),Path.Combine(root,name));
+                    }
+                }
+                break;
+            }catch(IOException){if(elapsed.ElapsedMilliseconds>=5000)throw;System.Threading.Thread.Sleep(100);}
+        }
+        using(Process.Start(new ProcessStartInfo(Launcher,login ? "--autostart" : ""){UseShellExecute=false,WorkingDirectory=root})){}
+    }
+    internal static void CleanInstalledPackages(){
+        if(!Directory.Exists(Cache) || IsLink(Cache))return;
+        foreach(string path in Directory.GetDirectories(Cache)){
+            Version version;
+            if(!Version.TryParse(Path.GetFileName(path),out version) || version>Current || IsLink(path))continue;
+            try{
+                string exe=Path.Combine(path,"MicBridge.exe");
+                if(!File.Exists(exe) || IsLink(exe) || FileVersion(exe)!=version)continue;
+                string vendor=Path.Combine(path,"vendor");
+                if(Directory.Exists(vendor) && IsLink(vendor))continue;
+                File.Delete(exe);
+                File.Delete(Path.Combine(path,"README.md"));
+                if(Directory.Exists(vendor)){
+                    File.Delete(Path.Combine(vendor,"VBCABLE.zip"));
+                    if(!Directory.EnumerateFileSystemEntries(vendor).Any())Directory.Delete(vendor);
+                }
+                if(!Directory.EnumerateFileSystemEntries(path).Any())Directory.Delete(path);
+            }catch(IOException){}catch(UnauthorizedAccessException){}catch(FormatException){}
+        }
+    }
     internal static string Check(){
         Release release;
         using(var reply=Request(Api).GetResponse())

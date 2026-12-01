@@ -266,6 +266,7 @@ sealed class PanelForm : Form {
         if(checking || IsDisposed)return;
         if(pendingUpdate){
             if(!manual)return;
+            if(recorder!=null && recorder.SavingCopy){MessageBox.Show(this,"正在保存录音副本，请稍后再更新。","重启更新");return;}
             if(worker!=null && worker.IsAlive){
                 MessageBox.Show(this, audio.Stop ? "音频处理正在停止，请稍后再点重启更新。" : "音频仍在处理中。请点「停止」，再重启更新。","重启更新");return;
             }
@@ -502,7 +503,7 @@ sealed class PanelForm : Form {
     }
     public PanelForm():this(false){}
     public PanelForm(bool atLogin) {
-        Text="MicBridge · 音频工作台"; Font=new Font("Microsoft YaHei UI",9.5f);
+        Text="MicBridge "+Updates.Current.ToString(3)+" · 音频工作台"; Font=new Font("Microsoft YaHei UI",9.5f);
         AutoScaleMode=AutoScaleMode.Dpi;AutoScroll=false;StartPosition=FormStartPosition.CenterScreen;
         ClientSize=new Size(996,539);BackColor=Color.FromArgb(237,242,242);ForeColor=Color.FromArgb(32,53,61);
         Controls.Add(viewport);
@@ -790,7 +791,14 @@ sealed class PanelForm : Form {
             return 0;
         }
         bool login=Array.IndexOf(args,"--autostart")>=0;
-        try{if(Updates.StartInstalled(login))return 0;}catch(Exception e){Debug.WriteLine(e.Message);}
+        if(Updates.InUpdateDirectory){
+            try{Updates.PromoteAndLaunch(login);return 0;}
+            catch(Exception e){MessageBox.Show("无法更新原安装目录。请关闭其他 MicBridge 实例，确认目录可写后重新启动。\n"+e.Message,"MicBridge 更新失败");return 1;}
+        }
+        try{
+            if(Updates.StartInstalled(login))return 0;
+            Updates.CleanInstalledPackages();
+        }catch(Exception e){Debug.WriteLine(e.Message);}
         Application.EnableVisualStyles(); Application.Run(new PanelForm(login)); return 0;
     }
 }

@@ -254,6 +254,7 @@ sealed class Audio {
 }
 
 sealed class PanelForm : Form {
+    EventWaitHandle showRequested;
     readonly NotifyIcon tray=new NotifyIcon();
     readonly ContextMenuStrip trayMenu=new ContextMenuStrip();
     Icon bridgeIcon;
@@ -590,6 +591,7 @@ sealed class PanelForm : Form {
         var timer=new System.Windows.Forms.Timer { Interval=80 };
         int listenTicks=0;
         timer.Tick+=delegate {
+            if(showRequested!=null && showRequested.WaitOne(0))RestorePanel();
             if(!pendingUpdate && !checking && DateTime.UtcNow>=nextCheck)CheckUpdates(false);
             if(++listenTicks>=25){listenTicks=0;ReadListen();}
             if(worker==null){
@@ -795,10 +797,27 @@ sealed class PanelForm : Form {
             try{Updates.PromoteAndLaunch(login);return 0;}
             catch(Exception e){MessageBox.Show("无法更新原安装目录。请关闭其他 MicBridge 实例，确认目录可写后重新启动。\n"+e.Message,"MicBridge 更新失败");return 1;}
         }
-        try{
-            if(Updates.StartInstalled(login))return 0;
-            Updates.CleanInstalledPackages();
-        }catch(Exception e){Debug.WriteLine(e.Message);}
-        Application.EnableVisualStyles(); Application.Run(new PanelForm(login)); return 0;
+        // Scope the workbench to this user and Windows session, across installation paths.
+        string instance=@"Local\MicBridge.Workbench."+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        using(var show=new EventWaitHandle(false,EventResetMode.AutoReset,instance+".Show"))
+        using(var mutex=new Mutex(false,instance)){
+            bool owner;
+            try{owner=mutex.WaitOne(0);}catch(AbandonedMutexException){owner=true;}
+            if(!owner){
+                if(!login)show.Set();
+                return 0;
+            }
+            try{
+                try{
+                    if(Updates.StartInstalled(login))return 0;
+                    Updates.CleanInstalledPackages();
+                }catch(Exception e){Debug.WriteLine(e.Message);}
+                Application.EnableVisualStyles();
+                var panel=new PanelForm(login);
+                panel.showRequested=show;
+                Application.Run(panel);
+                return 0;
+            }finally{mutex.ReleaseMutex();}
+        }
     }
 }

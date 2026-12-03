@@ -632,7 +632,19 @@ sealed class PanelForm : Form {
             if(recorder!=null && recorder.SavingCopy){
                 e.Cancel=true;MessageBox.Show(this,"正在保存录音副本，请稍后退出。","录音机");return;
             }
-            if(dirty && e.CloseReason==CloseReason.UserClosing && MessageBox.Show(this,"效果链有未保存的修改。放弃修改并退出吗？","退出 MicBridge",MessageBoxButtons.OKCancel)!=DialogResult.OK){e.Cancel=true;return;}
+            if(e.CloseReason==CloseReason.UserClosing){
+                bool running=worker!=null && worker.IsAlive;
+                bool recording=recorder!=null && recorder.Recording;
+                if(running || recording || dirty){
+                    string warning=(running ? "退出将停止当前的音频处理。\n" : "")
+                        +(recording ? "当前录音将停止并保存。\n" : "")
+                        +(dirty ? "效果链尚未保存的修改将丢失。\n" : "");
+                    if(MessageBox.Show(this,warning+"\n确定退出 MicBridge 吗？","退出 MicBridge",
+                        MessageBoxButtons.OKCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.OK){
+                        e.Cancel=true;return;
+                    }
+                }
+            }
             if(recorder!=null && !recorder.IsDisposed)recorder.Close();
             timer.Stop(); if(audio!=null) { audio.Stop=true; worker.Join(1500); } };
         SetupTray();

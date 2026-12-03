@@ -178,6 +178,7 @@ sealed partial class RecorderForm : Form {
     string selected,notice="";
     long displayedBlocks=-1;
     WaveRecording session;
+    internal bool Recording {get{return session!=null;}}
     Audio owner;
     [DllImport("winmm.dll",CharSet=CharSet.Unicode)]
     static extern int mciSendString(string command,StringBuilder result,int size,IntPtr callback);
@@ -219,8 +220,12 @@ sealed partial class RecorderForm : Form {
         files.DoubleClick+=delegate{TogglePlay();};
         record.Click+=delegate{if(session==null)Begin();else{session.Stop();record.Enabled=false;notice="正在保存";}};
         play.Click+=delegate{TogglePlay();};timeline.Seek+=Seek;
-        FormClosing+=delegate(object sender,FormClosingEventArgs e){if(copying){e.Cancel=true;return;}timer.Stop();CancelPreview();ClosePlayer();if(session!=null){session.Stop();session.Wait();Detach();}};
-        FormClosed+=delegate{timer.Dispose();tips.Dispose();fileMenu.Dispose();};
+        FormClosing+=delegate(object sender,FormClosingEventArgs e){if(copying)e.Cancel=true;};
+        FormClosed+=delegate{
+            timer.Stop();CancelPreview();ClosePlayer();
+            if(session!=null){session.Stop();session.Wait();Detach();}
+            timer.Dispose();tips.Dispose();fileMenu.Dispose();
+        };
         RefreshFiles();Tick();timer.Tick+=delegate{Tick();};timer.Start();
     }
     void SetButton(TransportButton b,bool active,string name){

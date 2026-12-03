@@ -66,6 +66,8 @@ sealed class WaveRecording {
     }
     long samplesWritten;
     public long Samples {get{return Interlocked.Read(ref samplesWritten);}}
+    readonly System.Diagnostics.Stopwatch elapsed=System.Diagnostics.Stopwatch.StartNew();
+    internal long ElapsedMilliseconds {get{return elapsed.ElapsedMilliseconds;}}
 
     public WaveRecording(string path,Audio source){
         destination=path;

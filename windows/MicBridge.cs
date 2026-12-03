@@ -159,7 +159,8 @@ sealed class Audio {
     public volatile PhoneInput Phone;
     public WaveRecording Recording;
     volatile bool inputReady;
-    public bool CanRecord {get{return inputReady && !Stop && (Phone==null || Phone.Peer!=null);}}
+    public volatile AutoInput Automatic;
+    public bool CanRecord {get{return inputReady && !Stop && (Automatic!=null || Phone==null || Phone.Peer!=null);}}
     void CaptureRecording(Array frame,int bytes){
         var recording=Volatile.Read(ref Recording);
         if(recording!=null)recording.Capture(frame,bytes);
@@ -196,15 +197,20 @@ sealed class Audio {
         finally{probing=false;}
     }
     public string Rtt { get{return rtt;} }
-    public void Run(int mic,int outputId,bool wifi=false) {
+    public void Run(int mic,int outputId,bool wifi=false,string fallbackKey=null) {
         IntPtr source=IntPtr.Zero,sink=IntPtr.Zero;
 
         PhoneInput phone=null;
+        FallbackMicrophone fallback=null;
         var inputs=new Buffer[5]; var outputs=new Buffer[5];
         try {
             var f=Wave.Format.Mono();
             Wave.Check(Wave.waveOutOpen(out sink,(uint)outputId,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输出设备");
-            if(wifi)Phone=phone=new PhoneInput(IPAddress.Any,PhoneInput.Port,
+            if(fallbackKey!=null){
+                Automatic=new AutoInput(this);
+                fallback=new FallbackMicrophone(fallbackKey);
+                Phone=phone=new PhoneInput(IPAddress.Any,PhoneInput.Port,Automatic.PhoneFrame,Automatic.Disconnected,true);
+            }else if(wifi)Phone=phone=new PhoneInput(IPAddress.Any,PhoneInput.Port,
                 frame=>CaptureRecording(frame,frame.Length),()=>EndRecording("iPhone 连接已中断"));
             else Wave.Check(Wave.waveInOpen(out source,(uint)mic,ref f,IntPtr.Zero,IntPtr.Zero,0),"打开输入设备");
             for(int i=0;i<inputs.Length;i++) {
@@ -224,7 +230,10 @@ sealed class Audio {
                 }
                 idle.Restart();
                 int count;
-                if(wifi)count=phone.Read(samples,!outputs[(write+outputs.Length-1)%outputs.Length].Queued);
+                if(fallback!=null){
+                    int local=fallback.Read(samples);
+                    count=Automatic.Read(phone,!outputs[(write+outputs.Length-1)%outputs.Length].Queued,samples,local,fallback.Name);
+                }else if(wifi)count=phone.Read(samples,!outputs[(write+outputs.Length-1)%outputs.Length].Queued);
                 else {count=inputs[read].Read(samples);inputs[read].Capture();read=(read+1)%inputs.Length;}
                 if(count==0){Thread.Sleep(2);continue;}
                 if(!wifi)CaptureRecording(samples,count*2);
@@ -243,6 +252,7 @@ sealed class Audio {
 
             inputReady=false;EndRecording(Error ?? "输入处理已停止");
             if(phone!=null)phone.Dispose();
+            if(fallback!=null)fallback.Dispose();
             if(source!=IntPtr.Zero) Wave.waveInReset(source);
             if(sink!=IntPtr.Zero) Wave.waveOutReset(sink);
             foreach(var b in inputs) if(b!=null) b.Dispose();
@@ -366,6 +376,10 @@ sealed class PanelForm : Form {
 
     readonly ComboBox sourceMode=new ComboBox(),outputDevice=new ComboBox();
     const string PhoneName="iPhone · Wi-Fi 直连";
+    const string AutoName="自动（iPhone 优先）",SystemDefault="跟随 Windows 默认输入";
+    readonly ComboBox fallbackDevice=new ComboBox();
+    Label fallbackLabel;
+    string wantedFallback="";
     string wantedInput="",wantedOutput="";
     Wave.Device SelectedInput {get{return sourceMode.SelectedItem as Wave.Device;}}
     Wave.Device SelectedOutput {get{return outputDevice.SelectedItem as Wave.Device;}}
@@ -455,6 +469,7 @@ sealed class PanelForm : Form {
         using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey)){
             key.SetValue("Preset",loaded);
             key.SetValue("InputDevice",wantedInput);
+            key.SetValue("FallbackDevice",wantedFallback);
             key.SetValue("OutputDevice",wantedOutput);
             key.SetValue("Gain",slider.Value);
         }
@@ -488,6 +503,7 @@ sealed class PanelForm : Form {
                 presets.SelectedItem=name;PresetStatus();
                 wantedInput=Convert.ToString(key.GetValue("InputDevice",Convert.ToInt32(key.GetValue("Input",0))==1 ? PhoneName : ""));
                 wantedOutput=Convert.ToString(key.GetValue("OutputDevice",""));
+                wantedFallback=Convert.ToString(key.GetValue("FallbackDevice",""));
                 Scan();
                 slider.Value=Math.Max(slider.Minimum,Math.Min(slider.Maximum,Convert.ToInt32(key.GetValue("Gain",0))));
             }finally{loading=false;}
@@ -515,7 +531,7 @@ sealed class PanelForm : Form {
         var title=Heading("MicBridge  /  音频工作台");title.ForeColor=Color.White;Put(header,title,20,19,350,35);
         var openRecorder=new Button();StyleButton(openRecorder,"录音机",false);Put(header,openRecorder,535,15,96,35);
         openRecorder.Click+=delegate{
-            if(recorder==null || recorder.IsDisposed){recorder=new RecorderForm(()=>audio,()=>SelectedInput==null ? null : SelectedInput.Name);recorder.Icon=bridgeIcon;recorder.Show(this);}
+            if(recorder==null || recorder.IsDisposed){recorder=new RecorderForm(()=>audio,()=>audio!=null && audio.Automatic!=null ? audio.Automatic.CurrentName??"等待输入" : SelectedInput==null ? null : SelectedInput.Name);recorder.Icon=bridgeIcon;recorder.Show(this);}
             else {if(recorder.WindowState==FormWindowState.Minimized)recorder.WindowState=FormWindowState.Normal;recorder.Activate();}
         };
         autoStart.Text="登录时自动启动";autoStart.ForeColor=Color.White;
@@ -527,6 +543,7 @@ sealed class PanelForm : Form {
         StyleButton(update,"检查更新",false);Put(io,update,199,14,90,30);update.Click+=delegate{CheckUpdates(true);};
         AddDevicePicker(io,sourceMode,"输入",51);
         AddDevicePicker(io,outputDevice,"输出",85);
+        fallbackLabel=AddDevicePicker(io,fallbackDevice,"备选",119);
         StyleButton(refresh,"刷新设备",false);Put(io,refresh,16,126,102,29);
         StyleButton(installCable,"安装 VB-CABLE",false);Put(io,installCable,125,126,164,29);
         installCable.Click+=delegate{InstallCable();};
@@ -602,13 +619,18 @@ sealed class PanelForm : Form {
                 return;
             }
             var phone=audio.Phone;
-            if(phone!=null)status.Text=(phone.Peer==null ? "等待 iPhone" : "iPhone 已连接")+" · TCP "+PhoneInput.Port;
+            var automatic=audio.Automatic;
+            if(automatic!=null){
+                string current=automatic.CurrentName;
+                status.Text=current==null ? "等待输入 · 备选设备不可用，正在监听 iPhone" : "当前输入："+current+(automatic.UsingPhone ? " · Wi-Fi" : " · 等待 iPhone");
+                if(!automatic.UsingPhone)phone=null;
+            }else if(phone!=null)status.Text=(phone.Peer==null ? "等待 iPhone" : "iPhone 已连接")+" · TCP "+PhoneInput.Port;
             int dsp=Interlocked.Exchange(ref audio.ProcessPeakUs,0);
             audio.RefreshRtt();
             int buffered=0,drops=0;
             bool connected=phone!=null && phone.Peer!=null;
             if(connected)phone.Snapshot(out buffered,out drops);
-            bool hasFrame=audio.LastFrameTick!=0 && unchecked((uint)(Environment.TickCount-audio.LastFrameTick))<500 && (phone==null || phone.Peer!=null);
+            bool hasFrame=audio.LastFrameTick!=0 && unchecked((uint)(Environment.TickCount-audio.LastFrameTick))<500 && (phone==null || phone.Peer!=null) && (automatic==null || automatic.CurrentName!=null);
             double subtotal=buffered+dsp/1000.0+audio.OutputQueueMs;
             bool localOnly=phone!=null && !audio.RttMs.HasValue;
             double estimate=subtotal+(phone!=null ? audio.RttMs.GetValueOrDefault()/2.0 : 0);
@@ -665,10 +687,12 @@ sealed class PanelForm : Form {
         Scan();
         if(!start.Enabled)return;
         int mic=SelectedInput.Id,outputId=SelectedOutput.Id;
-        bool wifi=SelectedInput.Name==PhoneName;
+        string fallbackKey=SelectedInput.Name==AutoName ? wantedFallback : null;
+        bool wifi=SelectedInput.Name==PhoneName || fallbackKey!=null;
+        fallbackDevice.Enabled=false;
         sourceMode.Enabled=false;outputDevice.Enabled=false;installCable.Enabled=false;
         audio=new Audio { GainDb=slider.Value, Chain=CurrentChain(), Spectrum=showSpectrum.Checked ? new SpectrumBuffer() : null };
-        worker=new Thread(()=>audio.Run(mic,outputId,wifi)); worker.IsBackground=true; worker.Start();
+        worker=new Thread(()=>audio.Run(mic,outputId,wifi,fallbackKey)); worker.IsBackground=true; worker.Start();
         refresh.Enabled=false; start.Text="停止";
         status.Text=SelectedOutput.IsCable ? "处理中 · 在通话软件中选择 CABLE Output" : "处理中 · 输出到 "+SelectedOutput.Name;
     }
@@ -740,6 +764,14 @@ sealed class PanelForm : Form {
         var wo=inputs.Find(d=>d.Name.IndexOf("WO Mic",StringComparison.OrdinalIgnoreCase)>=0);
         var vb=outputs.Find(d=>d.IsCable);
         cable=vb==null ? -1 : vb.Id;
+        var backups=inputs.FindAll(FallbackMicrophone.Eligible);
+        var systemDefault=new Wave.Device{Id=-1,Name=SystemDefault};
+        backups.Insert(0,systemDefault);
+        if(wantedFallback!="" && !backups.Exists(d=>d.Key==wantedFallback))
+            backups.Add(new Wave.Device{Id=-3,Name=wantedFallback});
+        FillPicker(fallbackDevice,backups,wantedFallback,systemDefault);
+        fallbackDevice.Enabled=true;
+        inputs.Add(new Wave.Device{Id=-3,Name=AutoName});
         inputs.Add(new Wave.Device{Id=-2,Name=PhoneName});
         FillPicker(sourceMode,inputs,wantedInput,wo);
         FillPicker(outputDevice,outputs,wantedOutput,vb);
@@ -750,16 +782,20 @@ sealed class PanelForm : Form {
         UpdateRoute();
         level.Text="输出峰值  −∞ dBFS     限幅上限  −1 dBFS"; meter.Value=0;
     }
-    void AddDevicePicker(Control panel,ComboBox picker,string label,int y){
-        Put(panel,new Label{Text=label,TextAlign=ContentAlignment.MiddleLeft},16,y,41,26);
+    Label AddDevicePicker(Control panel,ComboBox picker,string label,int y){
+        var caption=new Label{Text=label,TextAlign=ContentAlignment.MiddleLeft};
+        Put(panel,caption,16,y,41,26);
         picker.DropDownStyle=ComboBoxStyle.DropDownList;
         picker.AccessibleName=label+"设备";picker.DropDownWidth=350;
         Put(panel,picker,59,y,230,28);
         picker.SelectionChangeCommitted+=delegate{
             var device=(Wave.Device)picker.SelectedItem;
-            if(picker==sourceMode)wantedInput=device.Key;else wantedOutput=device.Key;
+            if(picker==sourceMode)wantedInput=device.Key;
+            else if(picker==fallbackDevice)wantedFallback=device.Id==-1 ? "" : device.Key;
+            else wantedOutput=device.Key;
             UpdateRoute();Remember();
         };
+        return caption;
     }
     static void FillPicker(ComboBox picker,List<Wave.Device> devices,string wanted,Wave.Device preferred){
         picker.BeginUpdate();
@@ -770,10 +806,15 @@ sealed class PanelForm : Form {
         }finally{picker.EndUpdate();}
     }
     void UpdateRoute(){
+        bool automatic=SelectedInput!=null && SelectedInput.Name==AutoName;
+        fallbackLabel.Visible=fallbackDevice.Visible=automatic;
+        double scale=header.Height/66.0;
+        refresh.Top=installCable.Top=(int)Math.Round((automatic ? 151 : 126)*scale);
+        listen.Top=(int)Math.Round((automatic ? 182 : 166)*scale);
         start.Enabled=SelectedInput!=null && SelectedOutput!=null;
         if(SelectedInput==null)status.Text="请选择输入设备，或连接设备后刷新。";
         else if(SelectedOutput==null)status.Text="请选择输出设备，或安装 VB-CABLE 后刷新。";
-        else if(SelectedInput.Name==PhoneName)status.Text="电脑 IPv4  "+PhoneInput.Addresses()+" · 开始处理后在 iPhone 上连接。";
+        else if(automatic || SelectedInput.Name==PhoneName)status.Text="电脑 IPv4  "+PhoneInput.Addresses()+" · 开始处理后在 iPhone 上连接。";
         else if(SelectedInput.Name.IndexOf("WO Mic",StringComparison.OrdinalIgnoreCase)>=0)status.Text="请先用 WO Mic 客户端连接 iPhone。";
         else status.Text="设备已就绪。";
     }

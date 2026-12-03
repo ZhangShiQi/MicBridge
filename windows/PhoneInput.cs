@@ -33,11 +33,13 @@ sealed class RecentAudioEvents {
 
 sealed class PhoneInput : IDisposable {
     internal const int Port=48620;
+    internal const int StallMs=600;
     const int FrameBytes=Buffer.Samples*2;
     readonly TcpListener listener;
     readonly Thread receiver;
     readonly Action<byte[]> recordFrame;
     readonly Action disconnected;
+    readonly bool resetStale;
     readonly object gate=new object();
     // Capacity absorbs bursts; it is not the target playback delay.
     internal const int Capacity=24;
@@ -52,7 +54,8 @@ sealed class PhoneInput : IDisposable {
     public volatile IPAddress Peer;
     public volatile string Error;
     public PhoneInput():this(IPAddress.Any,Port){}
-    internal PhoneInput(IPAddress bind,int port,Action<byte[]> recordFrame=null,Action disconnected=null){
+    internal PhoneInput(IPAddress bind,int port,Action<byte[]> recordFrame=null,Action disconnected=null,bool resetStale=false){
+        this.resetStale=resetStale;
         this.recordFrame=recordFrame;this.disconnected=disconnected;
         listener=new TcpListener(bind,port);
         listener.Start(1);
@@ -86,7 +89,13 @@ sealed class PhoneInput : IDisposable {
                         if(!Fill(socket,header) || System.Text.Encoding.ASCII.GetString(header)!="MBR1")continue;
                         var frame=new byte[FrameBytes];
                         Peer=((IPEndPoint)socket.RemoteEndPoint).Address;
+                        int previous=Environment.TickCount;
                         while(!stopping && Fill(socket,frame)){
+                            int now=Environment.TickCount;
+                            if(resetStale && unchecked((uint)(now-previous))>=StallMs){
+                                lock(gate){head=count=0;filteredDepth=shortenBudget=0;priming=true;}
+                            }
+                            previous=now;
                             if(recordFrame!=null)recordFrame(frame);
                             lock(gate){
                                 if(count==frames.Length){
